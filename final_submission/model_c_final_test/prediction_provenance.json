@@ -1,0 +1,21 @@
+{
+  "checkpoint": "runs\\final_second_hour_continuation\\weights\\best.pt",
+  "checkpoint_sha256": "e3e0709714e20a6849eeb3d08c80e87b6f2877f7bf855d0c0385bf98bbeb38d6",
+  "dataset_ledger_sha256": "aa8ea6a9888101587554a96ead9270dcdfa160d27e074c55a6076cfdd369d0bb",
+  "split": "test",
+  "image_count": 1473,
+  "detection_count": 119951,
+  "predictions_sha256": "884aa4e30f243312bcdd20572cf54f293c302ca078d5920e123910c4220927b2",
+  "timings_sha256": "0dc5b4262e50180c753eb5d4c1f20e51acaacf6f7d8c9fdece1b3a66c3b7e801",
+  "imgsz": 640,
+  "confidence_export_floor": 0.001,
+  "nms_iou": 0.7,
+  "batch": 1,
+  "device": 0,
+  "warmups": 5,
+  "latency_definition": "Ultralytics result.speed inference milliseconds, batch one after five warmups, CUDA synchronized",
+  "annotation_status": "EXPERIMENTAL / NOT FULLY HUMAN-VERIFIED",
+  "started_utc": "2026-11-30T13:45:46.333119+00:00",
+  "finished_utc": "2026-11-30T13:49:30.739082+00:00",
+  "status": "predictions_complete"
+}

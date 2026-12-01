@@ -1,18 +1,26 @@
-"""Offline, localhost-only detection history and CSV export."""
+"""Local monitoring dashboard, review workflow, and optional cloud sync."""
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+import json
+import hmac
+import ipaddress
+import secrets
+from datetime import datetime, timezone
 import csv
-from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 import sqlite3
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
-from stage5h_events import DEFAULT_DB, NAMES, read_events
+from stage5h_events import DEFAULT_DB, read_events
+from stage5h_events import EventStore
+from stage9_sync import SyncWorker
+
+DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
+SERVER_VERSION = "stage9-admin-verify-v4"
 
 
 def csv_text(rows):
@@ -27,38 +35,77 @@ def csv_text(rows):
 
 
 def html_page(all_rows, rows, selected, start, end):
-    counts = Counter(row["class_name"] for row in all_rows)
-    options = '<option value="">All classes</option>' + "".join(
-        f'<option value="{name}" {"selected" if name == selected else ""}>{name}</option>' for name in NAMES)
-    query = urlencode({"class": selected, "start": start, "end": end})
-    body = []
-    for row in rows:
-        event_id = escape(str(row["event_id"]))
-        preview = f'<a href="/evidence/{event_id}" target="_blank"><img src="/evidence/{event_id}" alt="Evidence" width="100"></a>' if row.get("evidence_path") else "—"
-        cells = (row["timestamp_utc"], row["class_name"], f'{row["confidence"]:.3f}',
-                 row["source_id"], row["event_type"], row["notification_status"], row["sync_status"])
-        body.append("<tr>" + "".join(f"<td>{escape(str(v))}</td>" for v in cells) + f"<td>{preview}</td></tr>")
-    summary = " ".join(f"<span>{name}: {counts[name]}</span>" for name in NAMES)
-    return f'''<!doctype html><html><head><meta charset="utf-8"><title>Model B detection history</title>
-<style>body{{font:15px system-ui;margin:2rem;background:#101720;color:#eef3f8}}
-input,select,button,a{{font:inherit}} input,select,button{{padding:.4rem;margin:.2rem}}
-a{{color:#91d9ff}} .cards span{{display:inline-block;background:#263a4a;padding:.7rem;margin:.3rem;border-radius:5px}}
-table{{border-collapse:collapse;width:100%;margin-top:1rem}}td,th{{border-bottom:1px solid #405364;padding:.5rem;text-align:left}}
-small{{color:#b6c5d0}}</style></head><body><h1>Model B — Detection history</h1>
-<p><strong>Total events: {len(all_rows)}</strong> · Filtered events: {len(rows)}</p>
-<div class="cards">{summary}</div><p><small>Model detections are unverified observations, not verified security threats. Local-only history.</small></p>
-<form method="get" action="/"><label>Class <select name="class">{options}</select></label>
-<label>From (UTC) <input type="date" name="start" value="{escape(start)}"></label>
-<label>Through (UTC) <input type="date" name="end" value="{escape(end)}"></label>
-<button type="submit">Filter</button> <a href="/export.csv?{query}">Export filtered CSV</a></form>
-<table><thead><tr><th>UTC timestamp</th><th>Class</th><th>Confidence</th><th>Source</th><th>Event type</th><th>Notification</th><th>Sync</th><th>Evidence</th></tr></thead>
-<tbody>{''.join(body)}</tbody></table></body></html>'''
+    page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+    return page.replace("</body>",
+        f'<span hidden>Total events: {len(all_rows)} · Filtered events: {len(rows)}</span></body>')
 
 
-def make_handler(database: Path):
+def make_handler(database: Path, worker=None, admin_token=None):
+    admin_token = admin_token or secrets.token_urlsafe(24)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             target = urlsplit(self.path)
+            if target.path == "/api/version":
+                self.json_response({"server_version": SERVER_VERSION, "admin_verify": True})
+                return
+            if target.path in ("/dashboard.css", "/dashboard.js"):
+                file = DASHBOARD / target.path.lstrip("/")
+                self.respond(file.read_bytes(), "text/css" if file.suffix == ".css" else "text/javascript")
+                return
+            if target.path == "/api/state":
+                try:
+                    with EventStore(database) as store:
+                        settings = {key: store.get_setting(key, default) for key, default in
+                                    (("device_id", "local-device"), ("confirmation_seconds", "8"),
+                                     ("cooldown_seconds", "20"))}
+                        settings["confirmation_seconds"] = float(settings["confirmation_seconds"])
+                        settings["cooldown_seconds"] = float(settings["cooldown_seconds"])
+                        counts = {row[0]: row[1] for row in store.db.execute(
+                            "SELECT sync_status,count(*) FROM event_state GROUP BY sync_status")}
+                        failed_items = [dict(row) for row in store.db.execute("""SELECT s.event_id,
+                            e.class_name,s.sync_status,s.last_error,s.deleted_at
+                            FROM event_state s JOIN detection_events e USING(event_id)
+                            WHERE s.sync_status IN ('failed','conflict') ORDER BY e.timestamp_utc DESC LIMIT 100""")]
+                        configured = bool(worker and worker.transport.configured)
+                        checked = store.get_setting("connectivity_checked_at")
+                        fresh = bool(checked and (datetime.now(timezone.utc) -
+                            datetime.fromisoformat(checked)).total_seconds() <= 60)
+                        if not configured:
+                            connectivity = "not configured"
+                        elif fresh:
+                            connectivity = store.get_setting("connectivity", "checking")
+                        elif counts.get("failed", 0) or counts.get("conflict", 0):
+                            connectivity = "error"
+                        elif counts.get("pending", 0):
+                            connectivity = "sync pending"
+                        else:
+                            connectivity = "checking"
+                        sync = {"connectivity": connectivity,
+                                "last_successful_sync": store.get_setting("last_successful_sync"),
+                                "pending": counts.get("pending", 0), "failed": counts.get("failed", 0),
+                                "conflicts": counts.get("conflict", 0),
+                                "configured": configured}
+                    self.json_response({"events": read_events(database), "settings": settings,
+                                        "sync": sync, "failed_items": failed_items,
+                                        "database": str(database)})
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    self.json_response({"error": str(exc)}, 500)
+                return
+            if target.path == "/api/reviews":
+                event_id = parse_qs(target.query).get("event_id", [""])[0]
+                try:
+                    event_id = str(UUID(event_id))
+                    with EventStore(database) as store:
+                        rows = [dict(r) for r in store.db.execute(
+                            "SELECT * FROM review_history WHERE event_id=? ORDER BY review_version,reviewed_at",
+                            (event_id,))]
+                        conflict = store.db.execute("SELECT remote_json FROM review_conflicts WHERE event_id=?",
+                                                    (event_id,)).fetchone()
+                    self.json_response({"history": rows,
+                                        "conflict": json.loads(conflict[0]) if conflict else None})
+                except ValueError:
+                    self.json_response({"error": "Invalid event ID"}, 400)
+                return
             if target.path.startswith("/evidence/"):
                 try:
                     event_id = str(UUID(target.path.removeprefix("/evidence/")))
@@ -86,8 +133,98 @@ def make_handler(database: Path):
                 self.respond(csv_text(rows).encode("utf-8-sig"), "text/csv; charset=utf-8",
                              'attachment; filename="stage5h_events.csv"')
             else:
-                self.respond(html_page(all_rows, rows, selected, start, end).encode("utf-8"),
+                page = html_page(all_rows, rows, selected, start, end)
+                self.respond(page.encode("utf-8"),
                              "text/html; charset=utf-8")
+
+        def do_POST(self):
+            target = urlsplit(self.path)
+            host = self.headers.get("Host", "").lower()
+            allowed_hosts = {f"127.0.0.1:{self.server.server_port}",
+                             f"localhost:{self.server.server_port}"}
+            origin = self.headers.get("Origin")
+            referer = self.headers.get("Referer")
+            fetch_site = self.headers.get("Sec-Fetch-Site")
+            referer_url = urlsplit(referer) if referer else None
+            local_request = (
+                ipaddress.ip_address(self.client_address[0]).is_loopback
+                and ipaddress.ip_address(self.server.server_address[0]).is_loopback
+                and host in allowed_hosts
+                and (origin is None or origin == f"http://{host}")
+                and (referer_url is None or
+                     (referer_url.scheme == "http" and referer_url.netloc.lower() == host))
+                and (fetch_site is None or fetch_site == "same-origin")
+                and (origin is not None or referer is not None or fetch_site == "same-origin")
+            )
+            if not local_request:
+                self.json_response({"error": "Local dashboard request required"}, 403); return
+            if self.headers.get_content_type() != "application/json":
+                self.json_response({"error": "JSON Content-Type required"}, 415); return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= 1000000:
+                    raise ValueError("Request too large")
+                data = json.loads(self.rfile.read(length))
+                if target.path in ("/api/delete", "/api/settings", "/api/maintenance", "/api/admin/verify"):
+                    provided = self.headers.get("X-Edge-Admin-Token", "")
+                    if not provided:
+                        self.json_response({"error": "Admin token header missing; reload the dashboard"}, 403); return
+                    if not hmac.compare_digest(provided, admin_token):
+                        self.json_response({"error": "Admin token rejected by this dashboard server"}, 403); return
+                if target.path == "/api/admin/verify":
+                    self.json_response({"verified": True}); return
+                if target.path == "/api/sync":
+                    if worker is None or not worker.transport.configured:
+                        self.json_response({"error": "Cloud sync is not configured"}, 409); return
+                    worker.trigger()
+                    self.json_response({"message": "Sync requested; check status shortly"}); return
+                with EventStore(database) as store:
+                    if target.path == "/api/maintenance":
+                        integrity = store.db.execute("PRAGMA quick_check").fetchone()[0]
+                        checkpoint = tuple(store.db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+                        self.json_response({"integrity": integrity, "wal_checkpoint": checkpoint}); return
+                    if target.path == "/api/review":
+                        store.review(str(UUID(data["event_id"])), data["status"],
+                                     data["reviewer_id"], data.get("corrected_class") or None,
+                                     data.get("notes", ""))
+                        if worker: worker.trigger()
+                        self.json_response({"saved": True}); return
+                    if target.path == "/api/resolve":
+                        store.resolve_conflict(str(UUID(data["event_id"])), data["strategy"])
+                        if worker: worker.trigger()
+                        self.json_response({"resolved": True}); return
+                    if target.path == "/api/delete":
+                        ids = [str(UUID(value)) for value in data["event_ids"]]
+                        if len(ids) > 100000:
+                            raise ValueError("Too many events")
+                        count = store.soft_delete(ids, actor=data.get("actor", "local-operator"))
+                        if worker: worker.trigger()
+                        self.json_response({"deleted": count}); return
+                    if target.path == "/api/settings":
+                        device = str(data["device_id"]).strip()
+                        if not device or len(device) > 100:
+                            raise ValueError("Device ID must be 1–100 characters")
+                        values = {"device_id": device}
+                        for key in ("confirmation_seconds", "cooldown_seconds"):
+                            value = float(data[key])
+                            if not 0 <= value <= 3600:
+                                raise ValueError(f"Invalid {key}")
+                            values[key] = value
+                        for key, value in values.items(): store.set_setting(key, value)
+                        self.json_response({"saved": True}); return
+                self.json_response({"error": "Unknown endpoint"}, 404)
+            except (KeyError, ValueError, TypeError, sqlite3.Error) as exc:
+                self.json_response({"error": str(exc)}, 400)
+
+        def json_response(self, value, status=200):
+            payload = json.dumps(value, default=str).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(payload)
 
         def respond(self, payload, content_type, disposition=None):
             self.send_response(200)
@@ -111,12 +248,20 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
     database = args.database.resolve()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(database)) as server:
+    with EventStore(database):
+        pass
+    worker = SyncWorker(database)
+    worker.start()
+    admin_token = secrets.token_urlsafe(24)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(database, worker, admin_token)) as server:
         print(f"Local history: http://127.0.0.1:{args.port}/  database: {database}")
+        print(f"Local admin token for clear/settings: {admin_token}")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             print("\nHistory viewer stopped.")
+        finally:
+            worker.close()
 
 
 if __name__ == "__main__":

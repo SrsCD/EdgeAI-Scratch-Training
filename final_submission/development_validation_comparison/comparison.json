@@ -1,0 +1,142 @@
+{
+  "status": "DEVELOPMENT ONLY; PROVISIONAL VALIDATION LABELS",
+  "settings": {
+    "imgsz": 640,
+    "confidence": 0.25,
+    "nms_iou": 0.7,
+    "matching_iou": 0.5,
+    "device": "0",
+    "per_class_sample": 12,
+    "distinct_images": 72,
+    "test_images_used": 0
+  },
+  "results": {
+    "original_12_epoch": {
+      "checkpoint": "runs\\scratch_yolo11n_stage3c_experimental_b16\\weights\\best.pt",
+      "checkpoint_sha256": "1bb3228630eb609b71cfb773ba67212c7641e0d477bdc4b79883ecd747c28a24",
+      "classes": {
+        "person": {
+          "support": 41,
+          "tp": 0,
+          "fp": 0,
+          "fn": 41,
+          "oversized": 0,
+          "precision": null,
+          "recall": 0.0
+        },
+        "helmet": {
+          "support": 45,
+          "tp": 16,
+          "fp": 5,
+          "fn": 29,
+          "oversized": 0,
+          "precision": 0.7619047619047619,
+          "recall": 0.35555555555555557
+        },
+        "safety_vest": {
+          "support": 49,
+          "tp": 28,
+          "fp": 14,
+          "fn": 21,
+          "oversized": 0,
+          "precision": 0.6666666666666666,
+          "recall": 0.5714285714285714
+        },
+        "backpack": {
+          "support": 13,
+          "tp": 11,
+          "fp": 6,
+          "fn": 2,
+          "oversized": 0,
+          "precision": 0.6470588235294118,
+          "recall": 0.8461538461538461
+        },
+        "knife": {
+          "support": 12,
+          "tp": 0,
+          "fp": 1,
+          "fn": 12,
+          "oversized": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "pistol": {
+          "support": 13,
+          "tp": 3,
+          "fp": 15,
+          "fn": 10,
+          "oversized": 2,
+          "precision": 0.16666666666666666,
+          "recall": 0.23076923076923078
+        }
+      },
+      "mean_wall_ms": 29.063315281139996,
+      "median_wall_ms": 19.265050010289997,
+      "wall_fps": 34.407636923958506
+    },
+    "continuation": {
+      "checkpoint": "runs\\final_stage3c_continuation_v12\\weights\\best.pt",
+      "checkpoint_sha256": "350d4b9032a6cfcf1928cb2794ac02ea89d4ba45d01dd8f752142502fcecb878",
+      "classes": {
+        "person": {
+          "support": 41,
+          "tp": 1,
+          "fp": 1,
+          "fn": 40,
+          "oversized": 0,
+          "precision": 0.5,
+          "recall": 0.024390243902439025
+        },
+        "helmet": {
+          "support": 45,
+          "tp": 20,
+          "fp": 6,
+          "fn": 25,
+          "oversized": 0,
+          "precision": 0.7692307692307693,
+          "recall": 0.4444444444444444
+        },
+        "safety_vest": {
+          "support": 49,
+          "tp": 29,
+          "fp": 7,
+          "fn": 20,
+          "oversized": 1,
+          "precision": 0.8055555555555556,
+          "recall": 0.5918367346938775
+        },
+        "backpack": {
+          "support": 13,
+          "tp": 11,
+          "fp": 2,
+          "fn": 2,
+          "oversized": 1,
+          "precision": 0.8461538461538461,
+          "recall": 0.8461538461538461
+        },
+        "knife": {
+          "support": 12,
+          "tp": 3,
+          "fp": 1,
+          "fn": 9,
+          "oversized": 0,
+          "precision": 0.75,
+          "recall": 0.25
+        },
+        "pistol": {
+          "support": 13,
+          "tp": 4,
+          "fp": 6,
+          "fn": 9,
+          "oversized": 5,
+          "precision": 0.4,
+          "recall": 0.3076923076923077
+        }
+      },
+      "mean_wall_ms": 16.14008472663247,
+      "median_wall_ms": 15.287549991626292,
+      "wall_fps": 61.95754340433651
+    }
+  },
+  "note": "Precision may count real but unannotated objects as false positives; no verified negatives."
+}

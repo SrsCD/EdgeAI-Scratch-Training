@@ -1,0 +1,36 @@
+# Stage 7B.2 — approval workflow and training decision
+
+**28 November 2026. Branch `improvement/stage7-accuracy`. Stage 7C remains blocked.** The [review interface](../scripts/stage3b_review_ui.html) now offers four explicit actions: **Save draft** (the historical `Correct` decision), **Approve complete annotations**, **Hold for uncertainty**, and **Reject incorrect annotations**. Reopening any item loads its saved boxes, notes and checks. Approval is never inferred from `Correct`; each save appends its full record to `review_queue/reviews/history.jsonl`. Annotation approval requires complete six-class review and valid nonduplicate boxes. A contradictory verified-negative flag blocks approval. Rights and final-group evidence are separate requirements for **training eligibility**, so a reviewer can approve boxes while honestly leaving permissions unresolved.
+
+The provenance panel shows the dataset source, original image ID, source-group hint, SHA-256 image hash, source license claim, local training-use evidence, underlying image-rights status, and redistribution status. These values come from the queue and [existing rights register](../data/interim/stage3b_review_v1/source_rights_register.csv). Source-level CC BY or public-domain claims are **not** treated as proof of rights in every underlying image. The register supports local review; individual image rights and redistribution remain unresolved. The final group ID and rights verification are human assertions, so they are not filled automatically.
+
+## Saved decisions and safe corrections
+
+The 12 saved reviews and 14 history entries remain unchanged: **11 Correct drafts, 1 Hold, 0 Approve, 0 Reject**. Draft deltas are **+3 person, +2 knife, −2 safety vest, and +3 redundant helmet boxes**. No draft box entered the dataset. `P5CT1`'s three identical helmet repeats can be removed with the new working-copy button; the Stage 7B label copy already excludes them. `P5CT2`'s negative flag conflicts with its positive boxes and has a one-click working-copy fix. Both require a subsequent explicit save. `P7B09`'s vest removals, `P7B11`'s added knives, and visible people missing from `P5CT1`, `P7B09`, `P7B11`, or `P7B12` need pixel review. No person or weapon box was invented, and `P7B03` remains Hold.
+
+The new local [stage7b2_v1 dataset](../data/experimental/stage7b2_v1/dataset_manifest.json) snapshots the current reviews and copies 7,680 labels from Stage 7B. It is explicitly [NOT READY](../data/experimental/stage7b2_v1/STATUS.txt). **New approved training label changes: 0.** The snapshot was built before the annotation-approval/training-eligibility separation; since it contains no Approve record, its labels and counts are unaffected. The 244 independently confirmed exact duplicate helmet rows remain removed (155 train, 48 validation, 41 test). All class-wise image and box counts are byte-for-byte the [Stage 7B.1 distribution](stage7b1_dataset_improvement_report.md#exact-before-and-after-statistics): train 5,417 images / 7,503 boxes; validation 790 / 1,109; test 1,473 / 2,033. The [preflight result](../reports/stage7b1/preflight_stage7b2_v1.json) passed label geometry, duplicate, hashes, split and recorded source-group leakage checks: zero changed files from Stage 7B, zero cross-split exact hashes/components/group hints. This does not prove scene independence or annotation completeness. Validation and test files, original datasets, checkpoints and evaluations were preserved.
+
+## Why another training run is not justified
+
+The provisional train counts are person **318 images / 649 boxes**, helmet **979 / 1,400**, safety vest **988 / 1,571**, backpack **673 / 702**, knife **749 / 749**, and pistol **2,078 / 2,432**. No source group has been certified as complete six-class training ground truth in the current manifest; there are **0 training-approved images per class**. The four sources lacking a person taxonomy contribute **5,098 train images** at risk of missing co-occurring people; this is a risk count, not 5,098 confirmed missing boxes. The 187 local Stage 2B pilot JPGs have zero exact-image overlap with those risk images, so their person labels cannot be copied onto them. The only person-label source contributes 319 train images. There are **0 verified target-free negatives** and **0 reviewed independent CCTV validation scenes**. The existing source mix is dominated by 2,078 pistol and 1,598 PPE images, while real people and surveillance scenes have little verified support. Product, cartoon and game-like examples need documented exclusion or an appropriate separate domain; they cannot establish real-scene accuracy.
+
+Approving all 11 Correct drafts would cover at most 11 of 5,417 train images and would still leave person, weapon and scene coverage unresolved. The smallest useful next pass is: finish the four changed-box records and `P7B12`; approve unchanged drafts only after complete six-class, group and rights checks; then review the **remaining 60** already prioritized images by source/domain, promoting only complete real scenes and excluding incomplete images from the next training subset. For each focus class, the current *verified independent validation-group* count is **0** against the Stage 7A proposed target of at least **30 positive groups**; the verified-negative-group count is **0 against 30**. These are validation support shortages, not claims that 30 arbitrary images would fix training. A complete source-level inventory of trustworthy six-class labels is still unavailable, so a defensible training-image shortage beyond the zero approved count cannot be estimated as a single number. Do not infer that source labels are complete merely because they contain one target class.
+
+## Exact next actions
+
+1. Open the existing saved edits (no redrawing required):
+
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\stage7b_review_server.py --port 8767
+   Start-Process 'http://127.0.0.1:8767/'
+   ```
+
+2. Resolve `P5CT1` duplicate boxes and `P5CT2` negative flag in the working copy; inspect pixels for `P7B09` vest identity and all missing co-occurring people; retain or reject `P7B03` explicitly. Verify all six classes, then click **Approve complete annotations**. Record original-image rights and final related-image group where evidence exists; otherwise leave those checks unset so the approved boxes remain outside training. Use Hold where annotation identity or completeness is unresolved. Approval writes a new append-only history event.
+3. After decisions, create a **new** version without overwriting this snapshot, then run full preflight:
+
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\stage7b1_reconcile.py --version stage7b2_v2
+   .\.venv\Scripts\python.exe scripts\stage7b1_preflight.py --version stage7b2_v2
+   ```
+
+4. Build a sufficiently large, complete real-scene training subset and a separately reviewed, source-group-independent validation set with verified negatives. Only then freeze a training YAML and use the original scratch-origin `runs/scratch_yolo11n_stage3c_experimental_b16/weights/best.pt` as the starting checkpoint under the bounded RTX 3050 configuration in the [Stage 7A training plan](stage7a_training_plan.md). No Stage 7C command is executable yet because there is no training-ready dataset. No training was run.

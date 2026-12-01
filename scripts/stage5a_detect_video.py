@@ -1,4 +1,4 @@
-"""Offline CCTV-style inference with the project's 12-epoch scratch checkpoint."""
+"""Offline frame-by-frame inference with a verified scratch-origin checkpoint."""
 from __future__ import annotations
 
 import argparse
@@ -37,15 +37,34 @@ def file_hash(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_checkpoint() -> dict:
-    if not CHECKPOINT.is_file() or file_hash(CHECKPOINT) not in EXPECTED_SHA256:
-        raise RuntimeError("The exact Stage 4A scratch best.pt is missing or changed")
-    info = json.loads(PROVENANCE.read_text(encoding="utf-8"))
-    if (info.get("initialization") != "architecture YAML random weights"
-            or info.get("pretrained") is not False or info.get("resume") is not False
-            or info.get("mode") != "full" or info.get("source") != "data/experimental/stage3c_v1"):
-        raise RuntimeError("Scratch checkpoint provenance does not match Stage 4A")
-    return info
+def check_checkpoint(checkpoint: Path = CHECKPOINT) -> tuple[dict, Path]:
+    checkpoint = checkpoint.resolve()
+    if not checkpoint.is_file():
+        raise RuntimeError(f"Checkpoint is missing: {checkpoint}")
+    if checkpoint == CHECKPOINT.resolve():
+        if file_hash(checkpoint) not in EXPECTED_SHA256:
+            raise RuntimeError("The exact Stage 4A scratch best.pt is missing or changed")
+        provenance = PROVENANCE
+        info = json.loads(provenance.read_text(encoding="utf-8"))
+        if (info.get("initialization") != "architecture YAML random weights"
+                or info.get("pretrained") is not False or info.get("resume") is not False
+                or info.get("mode") != "full" or info.get("source") != "data/experimental/stage3c_v1"):
+            raise RuntimeError("Scratch checkpoint provenance does not match Stage 4A")
+        return info, provenance
+    if checkpoint.name != "best.pt" or checkpoint.parent.name != "weights" or checkpoint.parent.parent.parent != (ROOT / "runs").resolve():
+        raise RuntimeError("Alternate checkpoint must be a local runs/<experiment>/weights/best.pt")
+    provenance = checkpoint.parent.parent / "continuation_provenance.json"
+    info = json.loads(provenance.read_text(encoding="utf-8"))
+    if (info.get("starting_checkpoint_sha256") not in EXPECTED_SHA256
+            or file_hash(checkpoint) != info.get("best_checkpoint_sha256")
+            or info.get("external_pretrained_weights") is not False
+            or info.get("held_out_test_images_used") != 0
+            or not str(info.get("outcome", "")).startswith("completed")
+            or info.get("arguments", {}).get("pretrained") is not False
+            or info.get("arguments", {}).get("resume") is not False):
+        raise RuntimeError("Alternate checkpoint lacks valid scratch-origin continuation provenance")
+    info["initialization"] = info["scratch_origin"]
+    return info, provenance
 
 
 def frame_source(path: Path):
@@ -144,7 +163,8 @@ def pad_for_mp4(frame: np.ndarray) -> np.ndarray:
 
 
 def process_video(path: Path, out_dir: Path, model, confidence: float, nms_iou: float,
-                  device: int | str, checkpoint_info: dict, checkpoint_hash: str) -> dict:
+                  device: int | str, checkpoint_info: dict, checkpoint_hash: str,
+                  checkpoint_path: Path = CHECKPOINT, provenance_path: Path = PROVENANCE) -> dict:
     fps, count_hint, frames, decoder = frame_source(path)
     out_dir.mkdir(parents=True, exist_ok=False)
     writer = None
@@ -225,8 +245,8 @@ def process_video(path: Path, out_dir: Path, model, confidence: float, nms_iou: 
             warnings.append("GIF may have variable frame delays; output MP4 uses constant nominal FPS, while CSV retains source timestamps")
         meta = {"status": status, "error": error, "experimental_provisional_model": True,
                 "input_path": str(path.resolve()), "input_sha256": file_hash(path),
-                "checkpoint_path": str(CHECKPOINT), "checkpoint_sha256": checkpoint_hash,
-                "checkpoint_provenance": str(PROVENANCE),
+                "checkpoint_path": str(checkpoint_path), "checkpoint_sha256": checkpoint_hash,
+                "checkpoint_provenance": str(provenance_path),
                 "checkpoint_initialization": checkpoint_info["initialization"],
                 "fixed_classes": list(NAMES), "device": str(device), "confidence_threshold": confidence,
                 "nms_iou_threshold": nms_iou, "decoder": decoder,
@@ -250,12 +270,15 @@ def process_video(path: Path, out_dir: Path, model, confidence: float, nms_iou: 
 
 
 def main():
-    p = argparse.ArgumentParser(description="Offline CCTV video inference using the fixed Stage 4A scratch best.pt")
+    p = argparse.ArgumentParser(description="Offline video inference using the original or provenanced scratch-origin checkpoint")
     p.add_argument("input", type=Path, help="Local MP4, AVI, MOV or GIF")
     p.add_argument("--confidence", type=float, default=0.25)
     p.add_argument("--nms-iou", type=float, default=0.70)
     p.add_argument("--output-root", type=Path, default=ROOT / "runs/stage5a")
     p.add_argument("--name", help="Optional output subdirectory name")
+    p.add_argument("--checkpoint", type=Path, default=CHECKPOINT,
+                   help="Original scratch checkpoint or provenanced local continuation best.pt")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = p.parse_args()
     if not args.input.is_file():
         p.error("Input video does not exist")
@@ -263,13 +286,16 @@ def main():
         p.error("confidence and NMS IoU must be strictly between 0 and 1")
     if args.input.suffix.lower() not in VIDEO_EXT | {".gif"}:
         p.error("Input must be MP4, AVI, MOV or GIF")
-    info = check_checkpoint()
-    checkpoint_hash = file_hash(CHECKPOINT)
+    info, provenance = check_checkpoint(args.checkpoint)
+    checkpoint_hash = file_hash(args.checkpoint)
     from ultralytics import YOLO
-    model = YOLO(str(CHECKPOINT))  # Local scratch checkpoint for inference only.
+    model = YOLO(str(args.checkpoint))  # Verified local scratch-origin checkpoint.
     if tuple(model.names[i] for i in range(6)) != NAMES:
         raise RuntimeError("Checkpoint class order differs from fixed six-class contract")
-    device = 0 if torch.cuda.is_available() and "3050" in torch.cuda.get_device_name(0) else "cpu"
+    cuda = torch.cuda.is_available() and torch.cuda.device_count() > 0
+    if args.device == "cuda" and not cuda:
+        p.error("CUDA device is unavailable")
+    device = 0 if args.device == "cuda" or (args.device == "auto" and cuda and "3050" in torch.cuda.get_device_name(0)) else "cpu"
     name = args.name or f"{args.input.stem}_{file_hash(args.input)[:8]}"
     if not name or name in {".", ".."} or any(c in name for c in "\\/:*?\"<>|"):
         p.error("Unsafe output name")
@@ -278,7 +304,7 @@ def main():
         p.error(f"Output directory already exists: {out_dir}")
     try:
         meta = process_video(args.input, out_dir, model, args.confidence, args.nms_iou,
-                             device, info, checkpoint_hash)
+                             device, info, checkpoint_hash, args.checkpoint, provenance)
     except (ValueError, RuntimeError, cv2.error) as exc:
         p.exit(2, f"Video processing failed: {exc}\n")
     print(json.dumps({"output": str(out_dir), "processed_frames": meta["processed_frames"],

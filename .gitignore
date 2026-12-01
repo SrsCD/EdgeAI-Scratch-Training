@@ -11,6 +11,10 @@ venv/
 .env
 .env.*
 !.env.example
+/dist/
+/cloud_dashboard/config.js
+/.wrangler/
+/supabase/.temp/
 *.pem
 *.key
 *credentials*.json
