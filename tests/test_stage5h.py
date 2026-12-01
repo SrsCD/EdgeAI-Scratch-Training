@@ -43,7 +43,7 @@ class EventTests(unittest.TestCase):
             self.assertEqual(len(read_events(path, "backpack", "2026-11-24", "2026-11-24")), 2)
             self.assertEqual(len(read_events(path, "helmet")), 0)
             self.assertEqual(rows[0]["event_type"], "model_detection_unverified")
-            self.assertEqual(rows[0]["sync_status"], "local_only")
+            self.assertEqual(rows[0]["sync_status"], "pending")
             self.assertIn("Total events: 3", html_page(rows, rows, "", "", ""))
             exported = list(csv.DictReader(StringIO(csv_text(rows))))
             self.assertEqual(len(exported), 3)

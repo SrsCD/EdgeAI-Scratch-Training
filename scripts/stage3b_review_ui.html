@@ -32,6 +32,7 @@
   <h2>Pilot queue</h2>
   <label>Source <select id="sourceFilter"><option value="">All</option></select></label>
   <label>Status <select id="statusFilter"><option value="">All</option><option>Pending</option><option>Correct</option><option>Hold</option><option>Approve</option><option>Reject</option></select></label>
+  <label>Group hint <input id="groupFilter" placeholder="Filter related images"></label>
   <label>Find ID <input id="search" placeholder="P0001"></label>
   <div class="row"><button id="prev">← Previous</button><button id="next">Next →</button></div>
   <div id="items"></div>
@@ -44,23 +45,43 @@
   <div class="two"><label>Class for new or selected box<select id="boxClass"></select></label><label>Selected box <input id="selectedIndex" readonly></label></div>
   <div class="box-fields"><label>cx<input id="cx" type="number" step="0.0001" min="0" max="1"></label><label>cy<input id="cy" type="number" step="0.0001" min="0" max="1"></label><label>w<input id="bw" type="number" step="0.0001" min="0" max="1"></label><label>h<input id="bh" type="number" step="0.0001" min="0" max="1"></label></div>
   <p id="boxCount"></p>
+  <div id="suggestions" class="muted"></div>
 </section>
 <section class="review">
   <h2>Decision and evidence</h2>
-  <p class="warn">Source boxes are provisional. Approval requires actual review of pixels, rights, and related images.</p>
+  <p class="warn">Source boxes are provisional. Annotation approval requires checking every visible target class. Training eligibility also requires image rights and source-group evidence.</p>
   <p><b>Review flags:</b> <span id="flags"></span></p>
   <p><b>Source claim:</b> <span id="license"></span> · <a id="sourceLink" target="_blank" rel="noopener">project page</a></p>
   <p><b>Group hint:</b> <code id="groupHint"></code></p>
+  <button id="relatedGroup">Show this related group</button>
+  <p><b>Missing-box candidates:</b> <span id="missingCandidates"></span></p>
+  <details open><summary>Source provenance and permissions</summary>
+    <p><b>Dataset:</b> <span id="datasetSource"></span></p>
+    <p><b>Original image ID:</b> <code id="originalId"></code></p>
+    <p><b>Image SHA-256:</b> <code id="imageHash"></code></p>
+    <p><b>Training-use evidence:</b> <span id="trainingUse"></span></p>
+    <p><b>Underlying image rights:</b> <span id="imageRights"></span></p>
+    <p><b>Redistribution permission:</b> <span id="redistribution"></span></p>
+    <p><b>Register state:</b> <span id="rightsState"></span></p>
+    <p class="muted">Source claims support local review only. Verify the underlying image before marking rights verified; training use and redistribution require separate evidence.</p>
+  </details>
+  <p id="conflicts" class="warn"></p>
+  <button id="removeDuplicates">Remove exact duplicate boxes from working copy</button>
+  <button id="clearNegative">Clear contradictory negative flag in working copy</button>
   <label>Reviewer name <input id="reviewer" autocomplete="name"></label>
   <label class="check"><input type="checkbox" id="taxonomy">Boxes and six fixed class definitions checked</label>
   <label class="check"><input type="checkbox" id="complete">Entire image checked for all six classes; missing targets corrected</label>
+  <label class="check"><input type="checkbox" id="realScene">Real photographic scene checked; no generated/cartoon/game image</label>
   <label class="check"><input type="checkbox" id="rights">Underlying image and annotation use rights verified</label>
   <label>Rights evidence / original source URL <textarea id="rightsEvidence" rows="2" placeholder="Record specific source and basis; a dataset badge alone is insufficient"></textarea></label>
+  <label class="check"><input type="checkbox" id="redistribution">Redistribution rights separately verified</label>
+  <label>Redistribution evidence <textarea id="redistributionEvidence" rows="2" placeholder="Leave blank unless exact-image redistribution is supported"></textarea></label>
   <label class="check"><input type="checkbox" id="groupResolved">Related images/scene/video checked; final group ID resolved</label>
   <label>Final source-group ID <input id="groupId" placeholder="e.g. siteA_camera3_2024-05-01"></label>
   <label class="check"><input type="checkbox" id="negative">Verified no target object (only for empty labels)</label>
   <label>Notes / reject reason <textarea id="notes" rows="3"></textarea></label>
-  <div class="controls"><button id="hold">Save Hold</button><button id="correct">Save Correct</button><button id="reject">Reject</button><button class="primary" id="approve">Approve</button></div>
+  <div class="controls"><button id="correct">Save draft</button><button id="hold">Hold for uncertainty</button><button id="reject">Reject incorrect annotations</button><button class="primary" id="approve">Approve complete annotations</button></div>
+  <p class="muted">Save draft keeps the historical Correct status. Approve accepts checked annotations for the next version; unresolved rights or group status keeps that image out of training. Every save is appended to review history.</p>
   <p id="message"></p>
 </section>
 </div>
@@ -68,15 +89,20 @@
 const names=['person','helmet','safety_vest','backpack','knife','pistol'];
 const colors=['#29bf70','#d59b22','#ee731d','#31a7d7','#d83a9f','#9b58df'];
 const $=id=>document.getElementById(id); const canvas=$('canvas'),ctx=canvas.getContext('2d');
-let queue=[],item=null,review=null,boxes=[],imageObj=new Image(),selected=-1,mode='select',drag=null,visible=[];
+let queue=[],item=null,review=null,boxes=[],suggestions=[],imageObj=new Image(),selected=-1,mode='select',drag=null,visible=[];
 function api(url,options){return fetch(url,options).then(async r=>{let x=await r.json();if(!r.ok)throw Error(x.error||r.statusText);return x})}
 function setMessage(t,bad=false){$('message').textContent=t;$('message').className=bad?'warn':'good'}
-function filtered(){let s=$('sourceFilter').value,t=$('statusFilter').value,q=$('search').value.trim().toLowerCase();return queue.filter(x=>(!s||x.source===s)&&(!t||x.status===t)&&(!q||x.id.toLowerCase().includes(q)))}
+function filtered(){let s=$('sourceFilter').value,t=$('statusFilter').value,q=$('search').value.trim().toLowerCase(),g=$('groupFilter').value.trim().toLowerCase();return queue.filter(x=>(!s||x.source===s)&&(!t||x.status===t)&&(!q||x.id.toLowerCase().includes(q))&&(!g||x.group.toLowerCase().includes(g)))}
 function renderList(){visible=filtered();$('items').innerHTML='';for(let x of visible){let d=document.createElement('div');d.className='item'+(item&&x.id===item.id?' active':'');d.innerHTML='<span>'+x.id+' <small>'+x.source.replace('_roboflow','')+'</small></span><small>'+x.status+'</small>';d.onclick=()=>openItem(x.id);$('items').append(d)}let counts={};queue.forEach(x=>counts[x.status]=(counts[x.status]||0)+1);$('progress').textContent=`${queue.length} queued · ${counts.Approve||0} approved · ${counts.Pending||0} pending`}
 async function loadQueue(){queue=await api('/api/queue');let src=[...new Set(queue.map(x=>x.source))];for(let s of src){let o=document.createElement('option');o.value=s;o.textContent=s;$('sourceFilter').append(o)}renderList();if(queue.length)await openItem(queue[0].id)}
-async function openItem(id){let x=await api('/api/item?id='+encodeURIComponent(id));item=x.item;review=x.review;boxes=structuredClone(review?review.boxes:item.provisional_boxes);selected=-1;drag=null;mode='select';$('title').textContent=`${item.id} · ${item.source}`;$('sourceInfo').textContent=`${item.archive} · ${item.image_path_in_zip} · original split ${item.source_split}`;$('flags').textContent=item.review_flags;$('license').textContent=item.source_license_claim;$('sourceLink').href=item.source_url;$('groupHint').textContent=item.source_group_hint;
-  $('reviewer').value=review?.reviewer||$('reviewer').value||'';$('taxonomy').checked=review?.taxonomy_checked||false;$('complete').checked=review?.six_class_checked||false;$('rights').checked=review?.rights_verified||false;$('rightsEvidence').value=review?.rights_evidence||'';$('groupResolved').checked=review?.group_resolved||false;$('groupId').value=review?.final_group_id||'';$('negative').checked=review?.verified_negative||false;$('notes').value=review?.notes||'';setMessage(review?`Saved: ${review.decision} by ${review.reviewer}`:'Pending review');imageObj=new Image();imageObj.onload=()=>{canvas.width=imageObj.naturalWidth;canvas.height=imageObj.naturalHeight;paint()};imageObj.src='/image/'+id;showSelection();renderList()}
-function paint(){if(!imageObj.complete||!canvas.width)return;ctx.drawImage(imageObj,0,0,canvas.width,canvas.height);boxes.forEach((b,i)=>{let x=(b.cx-b.w/2)*canvas.width,y=(b.cy-b.h/2)*canvas.height,w=b.w*canvas.width,h=b.h*canvas.height;ctx.strokeStyle=colors[b.class_id];ctx.lineWidth=i===selected?4:2;ctx.strokeRect(x,y,w,h);ctx.fillStyle=colors[b.class_id];ctx.fillRect(x,y-19,Math.max(42,names[b.class_id].length*8),19);ctx.fillStyle='white';ctx.font='14px system-ui';ctx.fillText(names[b.class_id],x+3,y-5);if(i===selected){ctx.fillStyle='#fff';ctx.fillRect(x+w-6,y+h-6,12,12);ctx.strokeRect(x+w-6,y+h-6,12,12)}});if(drag?.kind==='draw'){let x=Math.min(drag.startX,drag.x),y=Math.min(drag.startY,drag.y);ctx.strokeStyle=colors[Number($('boxClass').value)];ctx.lineWidth=2;ctx.strokeRect(x,y,Math.abs(drag.x-drag.startX),Math.abs(drag.y-drag.startY))}$('boxCount').textContent=`${boxes.length} boxes · ${mode} mode`}
+async function openItem(id){let x=await api('/api/item?id='+encodeURIComponent(id));item=x.item;review=x.review;boxes=structuredClone(review?review.boxes:item.provisional_boxes);suggestions=x.suggestions||[];selected=-1;drag=null;mode='select';$('title').textContent=`${item.id} · ${item.source}`;$('sourceInfo').textContent=`${item.archive} · ${item.image_path_in_zip} · original split ${item.source_split}`;$('flags').textContent=item.review_flags;$('license').textContent=x.provenance.license_claim;$('sourceLink').href=x.provenance.source_url||'#';$('groupHint').textContent=x.provenance.source_group_hint;
+  renderSuggestions();
+  $('missingCandidates').textContent=item.missing_box_candidates||item.review_flags||'Inspect all six target categories';
+  $('datasetSource').textContent=x.provenance.dataset_source;$('originalId').textContent=x.provenance.original_image_identifier;$('imageHash').textContent=x.provenance.image_sha256;$('trainingUse').textContent=x.provenance.training_use_evidence;$('imageRights').textContent=x.provenance.underlying_image_rights;$('redistribution').textContent=x.provenance.redistribution_permission;$('rightsState').textContent=x.provenance.review_state;
+  $('reviewer').value=review?.reviewer||$('reviewer').value||'';$('taxonomy').checked=review?.taxonomy_checked||false;$('complete').checked=review?.six_class_checked||false;$('realScene').checked=review?.real_scene_checked||false;$('rights').checked=review?.rights_verified||false;$('rightsEvidence').value=review?.rights_evidence||'';$('redistribution').checked=review?.redistribution_verified||false;$('redistributionEvidence').value=review?.redistribution_evidence||'';$('groupResolved').checked=review?.group_resolved||false;$('groupId').value=review?.final_group_id||'';$('negative').checked=review?.verified_negative||false;$('notes').value=review?.notes||'';setMessage(review?`Saved: ${review.decision} by ${review.reviewer}`:'Pending review');updateConflicts();imageObj=new Image();imageObj.onload=()=>{canvas.width=imageObj.naturalWidth;canvas.height=imageObj.naturalHeight;paint()};imageObj.src='/image/'+id;showSelection();renderList()}
+function updateConflicts(){let seen=new Set(),duplicates=0;for(let b of boxes){let k=[b.class_id,b.cx,b.cy,b.w,b.h].join(':');if(seen.has(k))duplicates++;seen.add(k)}let warnings=[];if(duplicates)warnings.push(`${duplicates} exact duplicate box(es)`);if($('negative').checked&&boxes.length)warnings.push('Verified negative conflicts with positive boxes');if(['P5CT1','P5CT2','P7B09','P7B11','P7B12'].includes(item?.id))warnings.push('Check visible people and all co-occurring target classes');if(item?.id==='P7B09')warnings.push('Confirm two saved safety-vest removals against pixels');$('conflicts').textContent=warnings.join(' · ')}
+function paint(){if(!imageObj.complete||!canvas.width)return;ctx.drawImage(imageObj,0,0,canvas.width,canvas.height);suggestions.forEach(b=>{ctx.save();ctx.setLineDash([8,5]);ctx.strokeStyle='#fff';ctx.lineWidth=3;ctx.strokeRect((b.cx-b.w/2)*canvas.width,(b.cy-b.h/2)*canvas.height,b.w*canvas.width,b.h*canvas.height);ctx.restore()});boxes.forEach((b,i)=>{let x=(b.cx-b.w/2)*canvas.width,y=(b.cy-b.h/2)*canvas.height,w=b.w*canvas.width,h=b.h*canvas.height;ctx.strokeStyle=colors[b.class_id];ctx.lineWidth=i===selected?4:2;ctx.strokeRect(x,y,w,h);ctx.fillStyle=colors[b.class_id];ctx.fillRect(x,y-19,Math.max(42,names[b.class_id].length*8),19);ctx.fillStyle='white';ctx.font='14px system-ui';ctx.fillText(names[b.class_id],x+3,y-5);if(i===selected){ctx.fillStyle='#fff';ctx.fillRect(x+w-6,y+h-6,12,12);ctx.strokeRect(x+w-6,y+h-6,12,12)}});if(drag?.kind==='draw'){let x=Math.min(drag.startX,drag.x),y=Math.min(drag.startY,drag.y);ctx.strokeStyle=colors[Number($('boxClass').value)];ctx.lineWidth=2;ctx.strokeRect(x,y,Math.abs(drag.x-drag.startX),Math.abs(drag.y-drag.startY))}$('boxCount').textContent=`${boxes.length} boxes · ${mode} mode`;updateConflicts()}
+function renderSuggestions(){let div=$('suggestions');div.innerHTML='';if(!suggestions.length){div.textContent='No model person suggestions. Absence is not a verified negative.';return}let title=document.createElement('p');title.textContent=`${suggestions.length} unverified person suggestion(s), shown as dashed boxes. Inspect pixels before adopting.`;div.append(title);suggestions.forEach((b,i)=>{let button=document.createElement('button');button.textContent=`Adopt suggestion ${i+1} (${b.confidence.toFixed(2)}) into working copy`;button.onclick=()=>{boxes.push({class_id:0,cx:b.cx,cy:b.cy,w:b.w,h:b.h});selected=boxes.length-1;showSelection();setMessage('Suggestion copied into working labels. Inspect and correct it before any approval.')};div.append(button)})}
 function showSelection(){let b=boxes[selected];$('selectedIndex').value=b?`${selected+1} of ${boxes.length}`:'None';for(let [key,id] of [['cx','cx'],['cy','cy'],['w','bw'],['h','bh']])$(id).value=b?b[key].toFixed(6):'';if(b)$('boxClass').value=b.class_id;paint()}
 function pos(e){let r=canvas.getBoundingClientRect();return{x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height}}
 function hit(x,y){for(let i=boxes.length-1;i>=0;i--){let b=boxes[i],x1=(b.cx-b.w/2)*canvas.width,y1=(b.cy-b.h/2)*canvas.height,x2=(b.cx+b.w/2)*canvas.width,y2=(b.cy+b.h/2)*canvas.height;if(Math.abs(x-x2)<14&&Math.abs(y-y2)<14)return{i,kind:'resize'};if(x>=x1&&x<=x2&&y>=y1&&y<=y2)return{i,kind:'move'}}return null}
@@ -86,10 +112,13 @@ canvas.onpointerup=e=>{if(!drag)return;if(drag.kind==='draw'){let p=pos(e),x1=Ma
 $('boxClass').onchange=()=>{if(selected>=0){boxes[selected].class_id=Number($('boxClass').value);paint()}};
 for(let [field,id] of [['cx','cx'],['cy','cy'],['w','bw'],['h','bh']])$(id).onchange=()=>{if(selected<0)return;let v=Number($(id).value);if(!Number.isFinite(v))return;let old=boxes[selected][field];boxes[selected][field]=v;let b=boxes[selected];if(b.w<=0||b.h<=0||b.cx-b.w/2<0||b.cy-b.h/2<0||b.cx+b.w/2>1||b.cy+b.h/2>1){boxes[selected][field]=old;setMessage('Coordinate is outside image',true)}showSelection()};
 $('selectMode').onclick=()=>{mode='select';paint()};$('drawMode').onclick=()=>{mode='draw';selected=-1;showSelection()};$('deleteBox').onclick=()=>{if(selected>=0){boxes.splice(selected,1);selected=-1;showSelection()}};
+$('removeDuplicates').onclick=()=>{if(!item)return;let seen=new Set(),before=boxes.length;boxes=boxes.filter(b=>{let k=[b.class_id,b.cx,b.cy,b.w,b.h].join(':');if(seen.has(k))return false;seen.add(k);return true});selected=-1;showSelection();setMessage(`Removed ${before-boxes.length} exact duplicate box(es) from working copy. Save a decision to record this change.`)};
+$('clearNegative').onclick=()=>{if(!item)return;if(boxes.length&&$('negative').checked){$('negative').checked=false;updateConflicts();setMessage('Cleared contradictory negative flag in working copy. Save a decision to record this change.')}else setMessage('No positive-box/negative-flag conflict to clear.')};
+$('negative').onchange=updateConflicts;
 window.onkeydown=e=>{if((e.key==='Delete'||e.key==='Backspace')&&document.activeElement===canvas&&selected>=0){boxes.splice(selected,1);selected=-1;showSelection()}};
-async function save(decision){if(!item)return;let payload={id:item.id,decision,reviewer:$('reviewer').value,boxes,notes:$('notes').value,rights_evidence:$('rightsEvidence').value,final_group_id:$('groupId').value,taxonomy_checked:$('taxonomy').checked,six_class_checked:$('complete').checked,rights_verified:$('rights').checked,group_resolved:$('groupResolved').checked,verified_negative:$('negative').checked};try{let r=await api('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});setMessage(`Saved ${r.decision} for ${r.id}`);let q=queue.find(x=>x.id===item.id);q.status=decision;q.box_count=boxes.length;renderList()}catch(e){setMessage(e.message,true)}}
+async function save(decision){if(!item)return;let payload={id:item.id,decision,reviewer:$('reviewer').value,boxes,notes:$('notes').value,rights_evidence:$('rightsEvidence').value,redistribution_evidence:$('redistributionEvidence').value,final_group_id:$('groupId').value,taxonomy_checked:$('taxonomy').checked,six_class_checked:$('complete').checked,real_scene_checked:$('realScene').checked,rights_verified:$('rights').checked,redistribution_verified:$('redistribution').checked,group_resolved:$('groupResolved').checked,verified_negative:$('negative').checked};try{let r=await api('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});setMessage(`Saved ${r.decision} for ${r.id}`);let q=queue.find(x=>x.id===item.id);q.status=decision;q.box_count=boxes.length;renderList()}catch(e){setMessage(e.message,true)}}
 for(let d of ['hold','correct','reject','approve'])$(d).onclick=()=>save(d[0].toUpperCase()+d.slice(1));
-$('sourceFilter').onchange=renderList;$('statusFilter').onchange=renderList;$('search').oninput=renderList;
+$('sourceFilter').onchange=renderList;$('statusFilter').onchange=renderList;$('search').oninput=renderList;$('groupFilter').oninput=renderList;$('relatedGroup').onclick=()=>{if(!item)return;$('sourceFilter').value='';$('statusFilter').value='';$('groupFilter').value=item.source_group_hint||'';renderList()};
 function step(delta){let list=filtered();let i=list.findIndex(x=>item&&x.id===item.id);if(!list.length)return;openItem(list[Math.max(0,Math.min(list.length-1,i+delta))].id)}$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
 for(let [i,n] of names.entries()){let o=document.createElement('option');o.value=i;o.textContent=`${i} ${n}`;$('boxClass').append(o)}
 loadQueue().catch(e=>setMessage(e.message,true));

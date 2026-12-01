@@ -1,4 +1,4 @@
-"""Live six-class webcam inference with the fixed scratch-trained YOLO11n checkpoint."""
+"""Live six-class webcam inference with a verified scratch-origin YOLO11n checkpoint."""
 from __future__ import annotations
 
 import argparse
@@ -14,31 +14,33 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 from ultralytics import YOLO
+from stage5a_detect_video import check_checkpoint as check_video_checkpoint
 from stage5h_events import DEFAULT_DB, EventStore, NAMES as EVENT_NAMES
+from stage9_confirmation import ConfirmationTracker
+from stage9_sync import SyncWorker
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = ROOT / "runs/scratch_yolo11n_stage3c_experimental_b16/weights/best.pt"
-EXPECTED_SHA256 = {
-    "1bb3228630eb609b71cfb773ba67212c7641e0d477bdc4b79883ecd747c28a24",  # local original
-    "ef582bf60d27ba640ff9a914de2b7e01fa203fb403e66476048a135e95e58276",  # public copy
-}
+MODEL_C = ROOT / "runs/final_second_hour_continuation/weights/best.pt"
+MODEL_C_SHA256 = "e3e0709714e20a6849eeb3d08c80e87b6f2877f7bf855d0c0385bf98bbeb38d6"
 NAMES = ("person", "helmet", "safety_vest", "backpack", "knife", "pistol")
 COLORS = ((40, 200, 80), (40, 190, 240), (20, 130, 255),
           (230, 160, 30), (170, 50, 225), (210, 70, 110))  # BGR
-TITLE = "Model B — Scratch-Trained YOLO11n"
+TITLE = "Edge Surveillance Monitor"
 
 
-def verify_checkpoint() -> str:
-    if not CHECKPOINT.is_file():
-        raise RuntimeError(f"Required scratch checkpoint is missing: {CHECKPOINT}")
+def verify_checkpoint(checkpoint: Path = CHECKPOINT) -> str:
+    if checkpoint.resolve() != MODEL_C.resolve():
+        check_video_checkpoint(checkpoint)
     digest = sha256()
-    with CHECKPOINT.open("rb") as handle:
+    with checkpoint.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    if digest.hexdigest() not in EXPECTED_SHA256:
-        raise RuntimeError("Scratch checkpoint hash changed; refusing to use different weights")
-    return digest.hexdigest()
+    fingerprint = digest.hexdigest()
+    if checkpoint.resolve() == MODEL_C.resolve() and fingerprint != MODEL_C_SHA256:
+        raise RuntimeError("Official Model C checkpoint differs from final evaluated weights")
+    return fingerprint
 
 
 def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
@@ -102,36 +104,39 @@ def detections_from_result(result, frame_shape):
     return found
 
 
-@lru_cache(maxsize=1)
-def title_patch():
+@lru_cache(maxsize=2)
+def title_patch(title=TITLE):
     """Pillow renders the em dash that OpenCV's Hershey fonts cannot render."""
     patch = Image.new("RGB", (470, 36), (20, 20, 20))
     try:
         font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", 22)
     except OSError:
         font = ImageFont.truetype("DejaVuSans.ttf", 22)
-    ImageDraw.Draw(patch).text((10, 4), TITLE, font=font, fill=(255, 255, 255))
+    ImageDraw.Draw(patch).text((10, 4), title, font=font, fill=(255, 255, 255))
     return cv2.cvtColor(np.asarray(patch), cv2.COLOR_RGB2BGR)
 
 
-def annotate(frame, found, fps: float, confidence: float):
+def annotate(frame, found, fps: float, confidence: float, title=TITLE, tracks=None, confirmation_seconds=8.0):
     # Preserve every captured pixel below a separate 70-pixel status band.
     # Ultralytics' xyxy values are in original-frame coordinates, so only the
     # band's vertical offset is added when drawing into the display image.
     height, width = frame.shape[:2]
-    band = 70
+    band = 42
     output = np.full((height + band, width, 3), (20, 20, 20), dtype=np.uint8)
     output[band:, :] = frame
-    patch = title_patch()
+    patch = title_patch(title)
     output[:patch.shape[0], :min(width, patch.shape[1])] = patch[:, :min(width, patch.shape[1])]
-    cv2.putText(output, f"Live FPS {fps:.1f}  |  Confidence {confidence:.2f}  |  +/- adjust  |  Q quit",
-                (10, 51), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
-    for class_id, score, (x1, y1, x2, y2) in found:
+    cv2.putText(output, f"FPS {fps:.1f}  |  Confidence {confidence:.2f}  |  Q quit",
+                (10, 37), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+    for index, (class_id, score, (x1, y1, x2, y2)) in enumerate(found):
         color = COLORS[class_id]
         y1 += band
         y2 += band
         cv2.rectangle(output, (x1, y1), (x2, y2), color, 2)
-        label = f"{NAMES[class_id]} {score:.2f}"
+        track = tracks[index] if tracks else None
+        progress = (" sustained" if track.confirmed else
+                    f" {min(confirmation_seconds, track.last_seen-track.first_seen):.1f}/{confirmation_seconds:g}s") if track else ""
+        label = f"{NAMES[class_id]} {score:.2f}{progress}"
         (text_width, text_height), baseline = cv2.getTextSize(
             label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
         label_top = max(band, y1 - text_height - baseline - 7)
@@ -158,11 +163,15 @@ def open_writer(path: Path, width: int, height: int, fps: float) -> cv2.VideoWri
 
 
 def run(args) -> None:
-    checkpoint_sha256 = verify_checkpoint()
+    checkpoint = getattr(args, "checkpoint", CHECKPOINT)
+    checkpoint_sha256 = verify_checkpoint(checkpoint)
+    window_title = TITLE
     source = SyntheticCapture(args.width, args.height) if args.self_test else open_camera(
         args.camera_index, args.width, args.height)
     writer = None
     events = None
+    sync_worker = None
+    tracker = None
     window_open = False
     frames = 0
     confidence = args.confidence
@@ -173,17 +182,25 @@ def run(args) -> None:
             print("CUDA GPU unavailable; using CPU. Live FPS may be lower.")
         else:
             print(f"Inference device: {torch.cuda.get_device_name(0)}")
-        model = YOLO(str(CHECKPOINT))
+        model = YOLO(str(checkpoint))
         model_names = tuple(model.names[i] for i in range(len(NAMES)))
         if model_names != NAMES or len(model.names) != len(NAMES):
             raise RuntimeError(f"Checkpoint class mapping differs from required six classes: {model.names}")
         if NAMES != EVENT_NAMES:
             raise RuntimeError("Event logger class mapping differs from model")
         if not args.self_test:
-            events = EventStore(args.database, checkpoint_id=f"scratch_yolo11n_stage3c_experimental_b16/best.pt:{checkpoint_sha256[:16]}")
+            events = EventStore(args.database, checkpoint_id=f"{checkpoint.parent.parent.name}/best.pt:{checkpoint_sha256[:16]}")
+            sync_worker = SyncWorker(args.database)
+            if sync_worker.transport.configured:
+                sync_worker.start()
             print(f"Local detection history: {events.path}")
+        args.confirmation_seconds = (args.confirmation_seconds if args.confirmation_seconds is not None
+            else float(events.get_setting("confirmation_seconds", "8")) if events else 8.0)
+        args.cooldown_seconds = (args.cooldown_seconds if args.cooldown_seconds is not None
+            else float(events.get_setting("cooldown_seconds", "20")) if events else 20.0)
+        tracker = ConfirmationTracker(args.confirmation_seconds, args.miss_tolerance_seconds)
         if not args.self_test:
-            cv2.namedWindow(TITLE, cv2.WINDOW_AUTOSIZE)
+            cv2.namedWindow(window_title, cv2.WINDOW_AUTOSIZE)
             window_open = True
             print("Camera opened. Press + or - to adjust confidence; Q to quit.")
         while True:
@@ -201,23 +218,22 @@ def run(args) -> None:
             if device == 0:
                 torch.cuda.synchronize(0)
             found = detections_from_result(result, frame.shape)
+            confirmed, visible = tracker.update(found, perf_counter())
             times.append(perf_counter())
             fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 else 0.0
-            display = annotate(frame, found, fps, confidence)
+            display = annotate(frame, found, fps, confidence, window_title,
+                               visible if args.show_confirmation_progress else None,
+                               args.confirmation_seconds)
             if events is not None:
-                # Keep the highest-confidence model box for each class on this
-                # frame. Cooldown suppresses repeat rows, never display boxes.
-                best = {}
-                for class_id, score, xyxy in found:
-                    if class_id not in best or score > best[class_id][0]:
-                        best[class_id] = (score, xyxy)
-                for class_id, (score, xyxy) in best.items():
-                    name = NAMES[class_id]
+                for track in confirmed:
+                    name = NAMES[track.class_id]
                     notify = name in args.notify_class
-                    event_id = events.add(class_id=class_id, confidence=score, xyxy=xyxy,
+                    event_id = events.add(class_id=track.class_id, confidence=track.confidence, xyxy=track.xyxy,
                                           source_id=f"webcam:{args.camera_index}",
                                           cooldown=args.cooldown_by_class.get(name, args.cooldown_seconds),
-                                          notification_status="console_sent" if notify else "disabled")
+                                          notification_status="console_sent" if notify else "disabled",
+                                          confirmation_seconds=track.last_seen-track.first_seen,
+                                          model_source="scratch")
                     if event_id is not None:
                         if args.save_evidence:
                             evidence = events.path.parent / "evidence" / f"{event_id}.jpg"
@@ -226,7 +242,7 @@ def run(args) -> None:
                                 raise RuntimeError(f"Could not save evidence image: {evidence}")
                             events.set_evidence(event_id, evidence)
                         if notify:
-                            print(f"\nUNVERIFIED DETECTION NOTICE: {name} {score:.2f}; event {event_id}")
+                            print(f"\nUNVERIFIED DETECTION NOTICE: {name} {track.confidence:.2f}; event {event_id}")
             counts = Counter(NAMES[class_id] for class_id, _, _ in found)
             summary = "  ".join(f"{name}:{counts[name]}" for name in NAMES)
             print(f"\rFrame {frames + 1}  FPS {fps:.1f}  conf {confidence:.2f}  {summary}   ",
@@ -243,7 +259,7 @@ def run(args) -> None:
             frames += 1
             if args.self_test:
                 break
-            cv2.imshow(TITLE, display)
+            cv2.imshow(window_title, display)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q")):
                 break
@@ -261,6 +277,8 @@ def run(args) -> None:
             writer.release()
         if events is not None:
             events.close()
+        if sync_worker is not None:
+            sync_worker.close()
         source.release()
         if window_open:
             cv2.destroyAllWindows()
@@ -272,6 +290,8 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=1280, help="Requested capture width (default: 1280)")
     parser.add_argument("--height", type=int, default=720, help="Requested capture height (default: 720)")
     parser.add_argument("--confidence", type=float, default=0.25, help="Initial confidence (default: 0.25)")
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT,
+                        help="Original scratch checkpoint or provenanced local continuation best.pt")
     parser.add_argument("--record", type=Path, help="Optional output MP4 path for actual live annotated frames")
     parser.add_argument("--record-fps", type=float, default=20.0,
                         help="Constant playback FPS for MP4 recording (default: 20)")
@@ -279,8 +299,11 @@ def main() -> int:
                         help="Process one synthetic frame through this checkpoint without opening a camera/window")
     parser.add_argument("--database", type=Path, default=DEFAULT_DB,
                         help="Persistent local SQLite path (default: runs/stage5h/events.sqlite3)")
-    parser.add_argument("--cooldown-seconds", type=float, default=10.0,
-                        help="Seconds between logged events of each class/source (default: 10)")
+    parser.add_argument("--confirmation-seconds", type=float, default=None, help="Default 8; overrides saved device setting")
+    parser.add_argument("--miss-tolerance-seconds", type=float, default=1.5)
+    parser.add_argument("--show-confirmation-progress", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--cooldown-seconds", type=float, default=None,
+                        help="Seconds between logged events of each class/source (default: 20)")
     parser.add_argument("--cooldown-class", action="append", default=[], metavar="CLASS=SECONDS",
                         help="Override cooldown for one class; repeat as needed")
     parser.add_argument("--save-evidence", action="store_true", help="Save annotated JPEG for logged events")
@@ -291,8 +314,12 @@ def main() -> int:
         parser.error("camera-index must be nonnegative and width/height must be at least 64")
     if not (0.0 < args.confidence < 1.0) or not (0.0 < args.record_fps <= 120.0):
         parser.error("confidence must be between 0 and 1; record-fps must be in (0, 120]")
-    if not np.isfinite(args.cooldown_seconds) or args.cooldown_seconds < 0:
+    if args.cooldown_seconds is not None and (not np.isfinite(args.cooldown_seconds) or args.cooldown_seconds < 0):
         parser.error("cooldown-seconds must be finite and nonnegative")
+    if args.confirmation_seconds is not None and (not np.isfinite(args.confirmation_seconds) or args.confirmation_seconds < 0):
+        parser.error("confirmation-seconds must be finite and nonnegative")
+    if not np.isfinite(args.miss_tolerance_seconds) or args.miss_tolerance_seconds < 0:
+        parser.error("miss-tolerance-seconds must be finite and nonnegative")
     args.cooldown_by_class = {}
     for item in args.cooldown_class:
         try:
